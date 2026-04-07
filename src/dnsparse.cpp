@@ -81,8 +81,10 @@ int skip_name(const char *ptr, int remaining)
 // @returns Length in bytes of retstr on exit.
 // @returns -1 on error.
 //-------------------------------------------------------------------------
-static int dnsReadName(string &retstr /* out */, uint16_t nameOffset, const char *payload, int payloadLen)
+static int dnsReadName(string &retstr /* out */, uint16_t nameOffset, const char *payload, int payloadLen, int depth = 0)
 {
+  // DNS names have max 127 labels; compression pointer chains should be far fewer.
+  if (depth > 16) return -1;
   if (nameOffset == 0 || nameOffset >= payloadLen) return -1;
 
   char tmp[MAX_STR_LEN];
@@ -92,16 +94,20 @@ static int dnsReadName(string &retstr /* out */, uint16_t nameOffset, const char
   const char *p = pstart;
   const char *end = payload + payloadLen;
   while (p < end) {
-    uint16_t dotLen = *p;
+    uint16_t dotLen = (uint8_t)*p;
     if ((dotLen & 0xc0) == 0xc0) {
       if (p > pstart)
       retstr = string(tmp,(int)(p - pstart -1));
 
-      p++;
+      // RFC 1035 s4.1.4: compression pointer is 2 bytes, offset is lower 14 bits.
+      if (p + 1 >= end) return -1;
+      int subOff = ((dotLen & 0x3F) << 8) | (uint8_t)*(p + 1);
       string subStr;
-      int subOff = (uint8_t)*p;
-      dnsReadName(subStr, subOff, payload, payloadLen);
-      retstr += '.' + subStr;
+      if (dnsReadName(subStr, subOff, payload, payloadLen, depth + 1) < 0) return -1;
+      if (p > pstart)
+        retstr += '.' + subStr;
+      else
+        retstr = subStr;
       return retstr.length();
     }
     if (((p + dotLen) >= end)) return -1;

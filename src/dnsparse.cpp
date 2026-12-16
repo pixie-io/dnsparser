@@ -1,357 +1,330 @@
 #include "../include/dnsparser.h"
-#include "cname_tracker.h"
-#include <stdint.h>
-#include <string.h> // memcpy
 
-#include <map>
-using namespace std;
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 
-/*
-* Implementation of DnsParser
-*/
-class DnsParserImpl : public DnsParser
-{
+namespace {
+
+// Sizes of DNS message sections (RFC 1035 section 4.1).
+constexpr size_t kHeaderSize = 12;
+constexpr size_t kQuestionFixedSize = 4;   // QTYPE + QCLASS
+constexpr size_t kRecordFixedSize = 10;    // TYPE + CLASS + TTL + RDLENGTH
+constexpr size_t kRDLengthOffset = 8;
+constexpr size_t kMaxNameSize = 255;
+// A domain name has at most 127 labels, and every compression pointer except the first follows a label.
+constexpr size_t kMaxNamePointers = 128;
+
+// Bounds on per-message work and memory allocation.
+constexpr uint16_t kMaxQuestions = 4;
+constexpr size_t kMaxAnswers = 256;
+
+constexpr uint16_t kDnsFlagResponse = 0x8000;
+constexpr uint16_t kDnsTypeA = 1;
+constexpr uint16_t kDnsTypeNS = 2;
+constexpr uint16_t kDnsTypeCNAME = 5;
+constexpr uint16_t kDnsTypeSOA = 6;
+constexpr uint16_t kDnsTypePTR = 12;
+constexpr uint16_t kDnsTypeMX = 15;
+constexpr uint16_t kDnsTypeTXT = 16;
+constexpr uint16_t kDnsTypeAAAA = 28;
+constexpr uint16_t kDnsTypeSRV = 33;
+constexpr uint16_t kDnsTypeNAPTR = 35;
+constexpr uint16_t kDnsTypeSVCB = 64;
+constexpr uint16_t kDnsTypeHTTPS = 65;
+constexpr uint16_t kDnsTypeANY = 255;
+
+inline uint16_t readU16(const uint8_t *buf, size_t pos) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(buf[pos]) << 8) |
+                               static_cast<uint16_t>(buf[pos + 1]));
+}
+
+inline uint16_t dnsOpcode(uint16_t flags) {
+  return static_cast<uint16_t>((flags >> 11) & 0x0f);
+}
+
+// Reads the domain name starting at pos, following RFC 1035 section 4.1.4 compression pointers.
+// Sets *end to the wire offset immediately after the name at pos, and *name (if non-null)
+// to the decoded dotted name.
+bool dnsReadName(const uint8_t *buf, size_t bufLen, size_t pos, size_t *end, std::string *name) {
+  char dotted[kMaxNameSize];
+  size_t numPointers = 0;
+  size_t nameSize = 0;
+
+  while (pos < bufLen) {
+    const uint8_t len = buf[pos];
+    if (len == 0) {
+      if (numPointers == 0) {
+        *end = pos + 1;
+      }
+      if (name != nullptr) {
+        if (nameSize > 0) {
+          name->assign(dotted, nameSize - 1);
+        } else {
+          name->clear();
+        }
+      }
+      return true;
+    }
+
+    if ((len & 0xc0) == 0xc0) {
+      if (pos + 1 >= bufLen) {
+        return false;
+      }
+      const size_t target = (static_cast<size_t>(len & 0x3f) << 8) | buf[pos + 1];
+      // RFC 1035 s4.1.4: a compression pointer refers to a prior occurrence, preventing loops.
+      if (target >= pos || numPointers == kMaxNamePointers) {
+        return false;
+      }
+      if (numPointers == 0) {
+        *end = pos + 2;
+      }
+      ++numPointers;
+      pos = target;
+      continue;
+    }
+
+    // Label types 0x40 and 0x80 are reserved.
+    if ((len & 0xc0) != 0) {
+      return false;
+    }
+
+    // Total wire name size including root label cannot exceed 255 octets.
+    if (nameSize + len + 2 > kMaxNameSize || pos + 1 + len > bufLen) {
+      return false;
+    }
+
+    std::memcpy(dotted + nameSize, buf + pos + 1, len);
+    nameSize += static_cast<size_t>(len) + 1;
+    dotted[nameSize - 1] = '.';
+    pos += 1 + static_cast<size_t>(len);
+  }
+
+  return false;
+}
+
+enum class RecordKind : uint8_t {
+  kIPv4,
+  kIPv6,
+  kCname,
+  kPtr,
+  kQuery,
+};
+
+struct ParsedRecord {
+  RecordKind kind;
+  uint16_t qtype = 0;
+  std::string name;
+  std::string target;
+  union {
+    in6_addr v6;
+    in_addr v4;
+  } addr{};
+};
+
+class DnsParserImpl : public DnsParser {
 public:
-  ~DnsParserImpl() = default;
+  explicit DnsParserImpl(DnsParserListener *listener) : _listener(listener) {}
+  ~DnsParserImpl() override = default;
 
-  // @implements
-  virtual int parse(const char *payload, int payloadLen);
-
-  DnsParserImpl(DnsParserListener* listener) : _listener(listener) {}
+  int parse(const char *payload, int payloadLen) override;
 
 private:
-
-  int    dnsReadQueries(const char *payload, int payloadLen, const char *ptr, int remaining, int numQueries, bool emit);
-  int    dnsReadAnswers(const char *payload, int payloadLen, const char *ptr, int remaining, int numAnswers);
-
-  DnsParserListener* _listener;
+  DnsParserListener *_listener;
 };
 
-//-------------------------------------------------------------------------
-// DnsParserNew - return new instance of DnsParserImpl
-//-------------------------------------------------------------------------
-std::unique_ptr<DnsParser> DnsParserNew(DnsParserListener* listener) {
+int DnsParserImpl::parse(const char *payload, int payloadLen) {
+  if (payload == nullptr || payloadLen < static_cast<int>(kHeaderSize)) {
+    return -1;
+  }
+
+  const auto *buf = reinterpret_cast<const uint8_t *>(payload);
+  const size_t bufLen = static_cast<size_t>(payloadLen);
+
+  const uint16_t flags = readU16(buf, 2);
+  const uint16_t numQueries = readU16(buf, 4);
+  const uint16_t numAnswers = readU16(buf, 6);
+  const uint16_t numAuth = readU16(buf, 8);
+  const uint16_t numAddl = readU16(buf, 10);
+
+  if (numQueries > kMaxQuestions) {
+    return -1;
+  }
+
+  const bool isResponse = (flags & kDnsFlagResponse) != 0;
+  const bool isStandardOpcode = dnsOpcode(flags) == 0;
+  const bool emitRecords = isStandardOpcode && (_listener != nullptr);
+
+  std::vector<ParsedRecord> records;
+  size_t pos = kHeaderSize;
+
+  if (!isResponse && emitRecords && numQueries > 0) {
+    records.reserve(numQueries);
+  }
+
+  for (uint16_t i = 0; i < numQueries; ++i) {
+    std::string qname;
+    const bool decodeQuery = !isResponse && emitRecords;
+    if (!dnsReadName(buf, bufLen, pos, &pos, decodeQuery ? &qname : nullptr) ||
+        pos + kQuestionFixedSize > bufLen) {
+      return -1;
+    }
+    if (decodeQuery) {
+      const uint16_t qtype = readU16(buf, pos);
+      ParsedRecord rec;
+      rec.name = std::move(qname);
+      if (qtype == kDnsTypeA) {
+        rec.kind = RecordKind::kIPv4;
+        rec.addr.v4 = in_addr{};
+      } else if (qtype == kDnsTypeAAAA) {
+        rec.kind = RecordKind::kIPv6;
+        rec.addr.v6 = in6_addr{};
+      } else {
+        rec.kind = RecordKind::kQuery;
+        rec.qtype = qtype;
+      }
+      records.push_back(std::move(rec));
+    }
+    pos += kQuestionFixedSize;
+  }
+
+  const size_t totalRecords =
+      static_cast<size_t>(numAnswers) + static_cast<size_t>(numAuth) + static_cast<size_t>(numAddl);
+  if (isResponse && emitRecords && numAnswers > 0) {
+    records.reserve(
+        std::min<size_t>({numAnswers, kMaxAnswers, bufLen / (kRecordFixedSize + 1)}));
+  }
+
+  size_t reportedAnswers = 0;
+  for (size_t i = 0; i < totalRecords; ++i) {
+    const bool isCandidateAnswer =
+        isResponse && i < numAnswers && reportedAnswers < kMaxAnswers;
+    std::string ownerName;
+    if (!dnsReadName(buf, bufLen, pos, &pos,
+                     (isCandidateAnswer && emitRecords) ? &ownerName : nullptr) ||
+        pos + kRecordFixedSize > bufLen) {
+      return -1;
+    }
+
+    const uint16_t type = readU16(buf, pos);
+    const size_t rdlength = readU16(buf, pos + kRDLengthOffset);
+    pos += kRecordFixedSize;
+    if (pos + rdlength > bufLen) {
+      return -1;
+    }
+
+    const size_t rdataEnd = pos + rdlength;
+    if (isCandidateAnswer) {
+      size_t nameEnd = 0;
+      ParsedRecord rec;
+      rec.name = std::move(ownerName);
+      switch (type) {
+        case kDnsTypeA:
+          if (rdlength != sizeof(in_addr)) {
+            return -1;
+          }
+          rec.kind = RecordKind::kIPv4;
+          std::memcpy(&rec.addr.v4, buf + pos, sizeof(in_addr));
+          break;
+        case kDnsTypeAAAA:
+          if (rdlength != sizeof(in6_addr)) {
+            return -1;
+          }
+          rec.kind = RecordKind::kIPv6;
+          std::memcpy(&rec.addr.v6, buf + pos, sizeof(in6_addr));
+          break;
+        case kDnsTypeCNAME:
+          if (!dnsReadName(buf, bufLen, pos, &nameEnd, emitRecords ? &rec.target : nullptr) ||
+              nameEnd != rdataEnd) {
+            return -1;
+          }
+          rec.kind = RecordKind::kCname;
+          break;
+        case kDnsTypePTR:
+          if (!dnsReadName(buf, bufLen, pos, &nameEnd, emitRecords ? &rec.target : nullptr) ||
+              nameEnd != rdataEnd) {
+            return -1;
+          }
+          rec.kind = RecordKind::kPtr;
+          break;
+        default:
+          pos = rdataEnd;
+          continue;
+      }
+      ++reportedAnswers;
+      if (emitRecords) {
+        records.push_back(std::move(rec));
+      }
+    }
+    pos = rdataEnd;
+  }
+
+  if (emitRecords && !records.empty()) {
+    _listener->onDnsReserve(records.size());
+    for (auto &rec : records) {
+      switch (rec.kind) {
+        case RecordKind::kIPv4:
+          _listener->onDnsRec(std::move(rec.name), rec.addr.v4);
+          break;
+        case RecordKind::kIPv6:
+          _listener->onDnsRec(std::move(rec.name), rec.addr.v6);
+          break;
+        case RecordKind::kCname:
+          _listener->onDnsRec(std::move(rec.name), std::move(rec.target));
+          break;
+        case RecordKind::kPtr:
+          _listener->onDnsPtr(std::move(rec.name), std::move(rec.target));
+          break;
+        case RecordKind::kQuery:
+          _listener->onDnsQuery(std::move(rec.name), rec.qtype);
+          break;
+      }
+    }
+  }
+
+  return static_cast<int>(pos);
+}
+
+}  // namespace
+
+std::string DnsParser::typeName(uint16_t type) {
+  switch (type) {
+    case kDnsTypeA:
+      return "A";
+    case kDnsTypeNS:
+      return "NS";
+    case kDnsTypeCNAME:
+      return "CNAME";
+    case kDnsTypeSOA:
+      return "SOA";
+    case kDnsTypePTR:
+      return "PTR";
+    case kDnsTypeMX:
+      return "MX";
+    case kDnsTypeTXT:
+      return "TXT";
+    case kDnsTypeAAAA:
+      return "AAAA";
+    case kDnsTypeSRV:
+      return "SRV";
+    case kDnsTypeNAPTR:
+      return "NAPTR";
+    case kDnsTypeSVCB:
+      return "SVCB";
+    case kDnsTypeHTTPS:
+      return "HTTPS";
+    case kDnsTypeANY:
+      return "ANY";
+    default:
+      // Unknown RR type mnemonic per RFC 3597 section 5.
+      return "TYPE" + std::to_string(type);
+  }
+}
+
+std::unique_ptr<DnsParser> DnsParserNew(DnsParserListener *listener) {
   return std::unique_ptr<DnsParser>(new DnsParserImpl(listener));
-}
-
-// Reads a uint16_t and byte-swaps ntohs()
-#define U16S(_PAYLOAD, _INDEX) \
-((((uint8_t*)(_PAYLOAD))[_INDEX] << 8) + ((uint8_t*)(_PAYLOAD))[_INDEX+1])
-
-
-struct dns_hdr_t
-{
-  uint16_t _txid;
-  uint16_t _flags;
-  uint16_t _numQueries;
-  uint16_t _numAnswers;
-  uint16_t _numAuth;
-  uint16_t _numAddl;
-};
-
-#define DNS_FLAG_RESPONSE 0x8000
-#define DNS_FLAG_OPCODE(FLGS) ((FLGS >> 11) & 0x0F)
-
-//-------------------------------------------------------------------------
-// skip_name - jump over name
-// @returns -1 on error, otherwise length of name
-//-------------------------------------------------------------------------
-int skip_name(const char *ptr, int remaining)
-{
-  const char *p = ptr;
-  const char *end = p + remaining;
-  while (p < end) {
-    int dotLen = *p;
-    if ((dotLen & 0xc0) == 0xc0) {
-      //printf("skip_name not linear!\n");
-    }
-    if (dotLen < 0 || dotLen >= remaining) return -1;
-    if (dotLen == 0) return (int)(p - ptr + 1);
-    p += dotLen + 1;
-    remaining -= dotLen + 1;
-  }
-  return -1;
-}
-
-#define MAX_STR_LEN 128
-
-//-------------------------------------------------------------------------
-// Reads the domain name at nameOffset in payload
-// retstr will contain domain name on exit.
-// @returns Length in bytes of retstr on exit.
-// @returns -1 on error.
-//-------------------------------------------------------------------------
-static int dnsReadName(string &retstr /* out */, uint16_t nameOffset, const char *payload, int payloadLen)
-{
-  if (nameOffset == 0 || nameOffset >= payloadLen) return -1;
-
-  char tmp[MAX_STR_LEN];
-  char *dest = tmp;
-
-  const char *pstart = payload + nameOffset;
-  const char *p = pstart;
-  const char *end = payload + payloadLen;
-  while (p < end) {
-    uint16_t dotLen = *p;
-    if ((dotLen & 0xc0) == 0xc0) {
-      if (p > pstart)
-      retstr = string(tmp,(int)(p - pstart -1));
-
-      p++;
-      string subStr;
-      int subOff = (uint8_t)*p;
-      dnsReadName(subStr, subOff, payload, payloadLen);
-      retstr += '.' + subStr;
-      return retstr.length();
-    }
-    if (((p + dotLen) >= end)) return -1;
-    if (dotLen == 0) {
-      if (p > pstart)
-      retstr = string(tmp,(int)(p - pstart -1));
-      return retstr.length();
-    }
-
-    // if we get here, dotLen > 0
-
-    // sanity check on max length of temporary buffer
-    if ((dest + dotLen + 1) >= (tmp + sizeof(tmp))) {
-      return -1;
-    }
-
-    if (dest != tmp) { *dest++ = '.'; }
-    p++;
-    memcpy(dest, p, dotLen);
-    p += dotLen;
-    dest += dotLen;
-  }
-
-  return -1;
-}
-
-struct dns_query_t
-{
-  uint16_t _nm;
-  uint16_t _type;
-  uint16_t _cls;
-};
-
-struct dns_ans_t
-{
-  uint16_t _nm;
-  uint16_t _type;
-  uint16_t _cls;
-  uint16_t _ttl1;   // if using uint32, compiler will pad struct.
-  uint16_t _ttl2;
-  uint16_t _datalen;
-};
-
-#define DNS_RECORD_TYPE_CNAME 5
-#define DNS_RECORD_TYPE_A     1  // ipv4 address
-#define DNS_RECORD_TYPE_AAAA 28  // ipv6
-#define DNS_RECORD_CLASS_IN 1
-
-//-------------------------------------------------------------------------
-// Read query records
-// @returns -1 on error
-// @returns Number of bytes taken up by query records
-//-------------------------------------------------------------------------
-int DnsParserImpl::dnsReadQueries(const char *payload, int payloadLen, const char *ptr, int remaining, int numQueries, bool emit)
-{
-  emit = emit && (0L != _listener);
-
-  int len = 0;
-  while(numQueries > 0)
-  {
-    dns_query_t query;
-
-    if ((remaining - len) <= (int) sizeof(query)) return -1;
-
-    const char *p = ptr + len;
-    int ptrOffset = (int)(p - payload);
-
-    query._nm = U16S(p,0);
-
-    string name;
-    int nameLen = 0;
-    int nameOffset = 0;
-    int fieldsOffset = 0;
-
-    if ((query._nm & 0xc000) == 0xc000) {
-      nameOffset = query._nm & 0x3fff;
-      nameLen = dnsReadName(name, nameOffset, payload, payloadLen);
-      fieldsOffset=0;
-    } else {
-      nameOffset = ptrOffset;
-      nameLen = dnsReadName(name, nameOffset, payload, payloadLen);
-      fieldsOffset=nameLen;
-    }
-
-    if (nameLen<=0) return -1;
-
-    query._type = U16S(p,fieldsOffset+2);
-    query._cls = U16S(p,fieldsOffset+4);
-
-    switch (query._type) {
-      case DNS_RECORD_TYPE_A:
-        if (emit)
-          _listener->onDnsRec(name, in_addr{});
-        break;
-      case DNS_RECORD_TYPE_AAAA:
-        if (emit)
-          _listener->onDnsRec(name, in6_addr{});
-        break;
-    }
-
-    len += sizeof(query) + fieldsOffset;
-
-    numQueries--;
-  }
-  return len;
-}
-
-//-------------------------------------------------------------------------
-// dnsReadAnswers
-// Read response records (numAnswers expected) at ptr.
-// _listener.onDnsRec() will be called for each record found.
-//
-// @param payload    Start of DNS payload.
-// @param payloadLen Length in bytes of payload.
-// @param ptr        Start of DNS Answer queries.
-// @param remaining  Bytes remaining after ptr to end of payload.
-// @param numAnswers The number of answer records expected.
-//
-// @returns -1 on error.
-// @returns Length in bytes of response record block.
-//-------------------------------------------------------------------------
-int DnsParserImpl::dnsReadAnswers(const char *payload, int payloadLen, const char *ptr, int remaining, int numAnswers)
-{
-  string firstName;
-
-  int len = 0;
-  while(numAnswers > 0)
-  {
-    dns_ans_t ans;
-
-    if ((remaining - len) <= (int) sizeof(ans)) return -1;
-
-    const char *p = ptr + len;
-    int ptrOffset = (int)(p - payload);
-
-    ans._nm = U16S(p,0);
-
-    string name;
-    int nameLen = 0;
-    int nameOffset = 0;
-    int fieldsOffset = 0;
-
-    if ((ans._nm & 0xc000) == 0xc000) {
-      nameOffset = ans._nm & 0x3fff;
-      nameLen = dnsReadName(name, nameOffset, payload, payloadLen);
-      fieldsOffset=0;
-    } else {
-      nameOffset = ptrOffset;
-      nameLen = dnsReadName(name, nameOffset, payload, payloadLen);
-      fieldsOffset=nameLen;
-    }
-
-    if (nameLen<=0) return -1;
-
-    ans._type = U16S(p,fieldsOffset+2);
-    ans._cls = U16S(p,fieldsOffset+4);
-    ans._datalen = U16S(p,fieldsOffset+10);
-
-
-    // check datalen bounds
-
-    if ((remaining - len - sizeof(ans) - fieldsOffset) < ans._datalen) {
-      return -1;
-    }
-
-    if (firstName.length() == 0) firstName = name;
-
-    // read data section
-
-    switch (ans._type) {
-      case DNS_RECORD_TYPE_CNAME:
-      {
-        string cname;
-        dnsReadName(cname, ptrOffset + sizeof(ans), payload, payloadLen);
-
-        if (0L != _listener) {
-          _listener->onDnsRec(name, cname);
-        }
-
-        break;
-      }
-      case DNS_RECORD_TYPE_A:
-      {
-        in_addr addr;
-        memcpy(&addr, p+sizeof(ans)+fieldsOffset, sizeof(addr));
-
-        if (0L != _listener)
-          _listener->onDnsRec(name, addr);
-
-        break;
-      }
-      case DNS_RECORD_TYPE_AAAA:
-      {
-        in6_addr addr;
-        memcpy(&addr, p+sizeof(ans)+fieldsOffset, sizeof(addr));
-
-        if (0L != _listener)
-          _listener->onDnsRec(name, addr);
-        break;
-      }
-      default:
-      break;
-    }
-
-    len += sizeof(ans) + fieldsOffset + ans._datalen;
-
-    numAnswers--;
-  }
-  return len;
-}
-
-
-//-------------------------------------------------------------------------
-// parse()
-// NOTE: Don't assume payload is DNS. Could be any protocol or garbage.
-// NOTE: Don't assume entire payload is present - packet capture may
-//       be truncated.
-// @param payload    Pointer to first byte in payload.
-// @param payloadLen Length in bytes of payload.
-//-------------------------------------------------------------------------
-int DnsParserImpl::parse(const char *payload, int payloadLen)
-{
-  dns_hdr_t hdr;
-  if (payloadLen < (int)sizeof(hdr)) return -1;
-
-  hdr._txid = U16S(payload,0);
-  hdr._flags = U16S(payload,2);
-  hdr._numQueries = U16S(payload,4);
-  hdr._numAnswers = U16S(payload,6);
-
-  if (DNS_FLAG_OPCODE(hdr._flags) != 0) return -1; // not a standard query.
-
-  bool request = ((hdr._flags & DNS_FLAG_RESPONSE) == 0);
-
-  if (hdr._numQueries > 4 || hdr._numAnswers > 20) return -1; // unreasonable?
-
-  int recordOffset = sizeof(hdr);
-  if (hdr._numQueries > 0) {
-    // Don't emit queries when parsing a response. It's repeated in the response anyways.
-    bool emit_queries = request;
-    int size = dnsReadQueries(payload, payloadLen, payload + recordOffset, payloadLen - recordOffset, hdr._numQueries, emit_queries);
-    if (size < 0) return -1; // error
-    recordOffset += size;
-    if ((payloadLen - recordOffset) < 0) return -1;
-  }
-  if (hdr._numAnswers > 0) {
-    int size = dnsReadAnswers(payload, payloadLen, payload + recordOffset, payloadLen - recordOffset, hdr._numAnswers);
-    if (size < 0) return -1; // error
-    recordOffset += size;
-    if ((payloadLen - recordOffset) < 0) return -1;
-  }
-  return 0;
 }
